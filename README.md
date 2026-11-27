@@ -1037,16 +1037,549 @@ The two required output files were created:
 
 # Part D — Support Copilot: Prompts, Validation, Retrieval, Retention Briefs
 
-To be completed.
+Part D builds a support copilot that can classify customer tickets, extract structured information, answer questions using company policies and generate retention recommendations for high-priority subscribers.
+
+The implementation uses `llm_client.py`, `policy_assistant.py` and `copilot.py`. The supplied `mock_llm.py` file was kept unchanged.
+
+## D1. Build the LLM client
+
+I created `call_llm()` in `llm_client.py` to send messages to the LLM API and handle different response conditions.
+
+The default configuration uses the supplied mock API. The client also supports live API mode through an environment variable.
+
+### Client features
+
+| Feature | Implementation |
+|---|---|
+| Model | `openai/gpt-4o-mini` |
+| Default mode | Mock API |
+| Live mode | Uses `requests.post()` |
+| Authentication | Bearer token in the Authorization header |
+| Temperature | 0.0 by default |
+| Maximum tokens | 300 by default |
+| Rate-limit handling | Retries HTTP 429 responses |
+| Retry limit | Maximum 3 retries |
+| Retry delay | Exponential backoff |
+| Error handling | Clear messages for unsuccessful responses |
+| Token limit | Warns when the response is cut short |
+
+The client retries rate-limit responses using exponential backoff. It does not retry ordinary errors such as 400, 401 or 404.
+
+The API key is read from the `OPENROUTER_API_KEY` environment variable in live mode. It is not hardcoded in the Python file.
+
+### Client demonstrations
+
+I tested the client using five demonstrations.
+
+| Demonstration | Result |
+|---|---|
+| Missing Authorization header | Returned 401 Unauthorized |
+| Incorrect API URL | Returned 404 Not Found |
+| Very small token limit | Detected a response cut short |
+| Conversation memory | Used previous messages to identify the name Asha |
+| Rate-limit handling | Recovered from 3 rate-limit responses |
+
+### Conversation memory test
+
+Without the earlier conversation, the response was:
+
+`I do not know your name.`
+
+After providing the earlier message `My name is Asha.`, the response was:
+
+`Your name is Asha.`
+
+This demonstrates that the client sends the conversation messages as context. It does not mean the model automatically remembers information across separate conversations.
+
+### Rate-limit test
+
+| Result | Count |
+|---|---:|
+| Successful requests | 30 |
+| Total mock API calls | 33 |
+| Rate limits recovered | 3 |
+
+The client successfully completed all 30 requests after recovering from the three rate-limit responses.
+
+## D2. Ticket classification and prompt experiments
+
+I used LangChain's `ChatPromptTemplate` and `StrOutputParser` to build a ticket classification chain.
+
+The tickets were classified into four categories:
+
+- `billing`
+- `signal`
+- `plan_change`
+- `cancellation`
+
+Four tickets containing `...` were excluded because they did not contain readable ticket text. Therefore, 146 tickets were evaluated.
+
+### Prompt experiments
+
+I compared three prompt approaches.
+
+**1. Weak prompt**
+
+The weak prompt only instructed the model to classify the ticket:
+
+`TICKET CLASSIFIER. Classify the ticket.`
+
+It did not explain the expected categories or response format.
+
+**2. Zero-shot prompt**
+
+The stronger zero-shot prompt explained the task, defined the four allowed categories and instructed the model to return only one category.
+
+**3. Few-shot prompt**
+
+The few-shot prompt used the same classification instructions and included 13 examples showing how tickets should be classified.
+
+### Classification results
+
+| Experiment | Valid labels | Correct predictions | Accuracy |
+|---|---:|---:|---:|
+| Weak prompt | 0 / 146 | 0 | Not applicable |
+| Zero-shot prompt | 146 / 146 | 123 | 84.25% |
+| Few-shot prompt | 146 / 146 | 142 | 97.26% |
+
+The weak prompt did not produce valid category labels. The zero-shot prompt produced valid labels for all 146 tickets, with 123 correct predictions.
+
+The few-shot prompt achieved the best result, correctly classifying 142 of the 146 tickets.
+
+Each experiment recovered 18 rate-limit responses and made 164 total mock API calls.
+
+### Misclassified few-shot tickets
+
+The four remaining classification errors were:
+
+| Ticket ID | Actual category | Predicted category | Main issue |
+|---|---|---|---|
+| T0041 | plan_change | billing | The customer mentioned a successful recharge and then requested a plan upgrade. |
+| T0094 | cancellation | signal | The customer wanted to cancel because the picture kept freezing. |
+| T0110 | signal | cancellation | The customer explicitly said they did not want to cancel but reported no signal. |
+| T0136 | signal | cancellation | The customer denied wanting to cancel and reported a signal problem. |
+
+These errors show that the classifier can be confused by tickets containing multiple intents or negated requests. It may focus on individual keywords instead of the customer's main issue.
+
+### Possible improvements
+
+Improve the prompt with examples of tickets containing multiple intents and negated requests, and instruct the model to prioritise the customer's main issue.
+
+For tickets with two independent requests, use multi-label classification or split the ticket into separate support tasks instead of forcing one category.
+
+### Chain-of-thought discussion
+
+Chain-of-thought prompting may help the model distinguish the customer's main issue from secondary details, especially when a ticket contains multiple intents or negation. However, it was not separately tested in this experiment, and requiring reasoning may increase response length without guaranteeing better classification accuracy.
+
+### Saved classification output
+
+The results were saved to:
+
+`outputs/ticket_classification.csv`
+
+The file contains 146 rows and four columns:
+
+- `ticket_id`
+- `true_category`
+- `zero_shot`
+- `few_shot`
+
+## D3. Structured ticket extraction using Pydantic
+
+I created a Pydantic model called `TicketRecord` in `llm_client.py` to extract structured information from customer tickets.
+
+The model validates four fields:
+
+| Field | Type | Validation |
+|---|---|---|
+| `subscriber_id` | Optional string | May be missing |
+| `category` | Literal | Must be billing, signal, plan_change, cancellation or other |
+| `urgency` | Integer | Must be between 1 and 5 |
+| `wants_refund` | Boolean | Must be True or False |
+
+I used LangChain's `PydanticOutputParser` to provide the required output format and validate the model response.
+
+### Validation demonstrations
+
+I tested the Pydantic model with valid and invalid values.
+
+| Test | Input | Result |
+|---|---|---|
+| String urgency | `"3"` | Converted to integer 3 |
+| Invalid urgency | `9` | Rejected because it exceeds the maximum of 5 |
+| Invalid category | `refund` | Rejected because it is not an allowed category |
+
+The validation checks help prevent incorrect or unexpected model responses from being saved as valid structured records.
+
+### Retry handling
+
+I processed all 150 tickets in their original file order.
+
+When a model response failed validation, the program retried up to two additional times. The validation error was included in the next request so the model could correct its response.
+
+Tickets that still failed validation after the retries were marked for manual review.
+
+### Extraction results
+
+| Result | Count |
+|---|---:|
+| Total tickets | 150 |
+| Valid on first attempt | 118 |
+| Valid after retry | 28 |
+| Manual review | 4 |
+| First-attempt failures | 32 |
+| Rate limits recovered | 23 |
+| Total mock API calls | 209 |
+
+Out of the 150 tickets, 146 produced valid structured records. Four tickets required manual review after all attempts failed.
+
+### Extracted record checks
+
+| Check | Result |
+|---|---:|
+| Total JSONL records | 150 |
+| Valid records | 146 |
+| Manual review records | 4 |
+| Records with refund requested | 31 |
+| Records with missing subscriber ID | 75 |
+
+The extracted category counts were:
+
+| Category | Count |
+|---|---:|
+| Billing | 51 |
+| Signal | 48 |
+| Plan change | 28 |
+| Cancellation | 19 |
+
+The four manual-review records have a null record value because a valid structured record could not be produced.
+
+### Saved extraction output
+
+The results were saved to:
+
+`outputs/ticket_extractions.jsonl`
+
+Each line contains:
+
+- `ticket_id`
+- `status`
+- `attempts`
+- `record`
+
+The JSONL file was checked to confirm that it contains 150 records and that the valid and manual-review counts match the experiment results.
+
+## D4. Policy question answering using RAG
+
+I built a policy assistant in `policy_assistant.py` using ChromaDB for retrieval.
+
+The assistant searches the company policy documents and uses the retrieved information to answer customer questions. This helps keep answers connected to the available policy information.
+
+### Policy documents
+
+The RAG system uses five policy files from `data/policies/`.
+
+These documents cover recharge and refund rules, plan changes, retention offers, cancellation and technical support.
+
+### Chunking
+
+I divided the policy documents into smaller text chunks before storing them in ChromaDB.
+
+| Setting | Value |
+|---|---:|
+| Chunk size | 400 characters |
+| Overlap | 60 characters |
+| Total policy chunks | 13 |
+| Retrieval method | Cosine similarity |
+| Number of retrieved chunks | 3 |
+
+The overlap helps preserve context between neighbouring chunks.
+
+### Embeddings and vector storage
+
+I used ChromaDB with the `ONNXMiniLM_L6_V2()` embedding function and cosine similarity.
+
+The embedding function converts policy text and customer questions into numerical representations. ChromaDB uses these representations to retrieve policy text that is semantically similar to the question.
+
+The vector database is created in memory when the policy assistant runs.
+
+### Retrieval threshold and fallback
+
+The assistant retrieves the top three policy chunks for a question.
+
+I used a similarity threshold of 0.32. If the best retrieved result is below this threshold, the assistant does not call the LLM to generate a policy answer.
+
+Instead, it returns the exact fallback response:
+
+`I don't have enough information to answer that.`
+
+This helps avoid answering questions when the policy documents do not contain enough supporting information.
+
+### Policy retrieval evaluation
+
+I evaluated 16 questions:
+
+- 12 answerable questions with expected policy information.
+- 4 unanswerable questions that were not supported by the policy documents.
+
+### Retrieval results
+
+| Metric | Result |
+|---|---:|
+| Total questions | 16 |
+| Answerable questions | 12 |
+| Unanswerable questions | 4 |
+| Top-1 retrieval hits | 12 / 12 |
+| Top-3 retrieval hits | 12 / 12 |
+| Keyword baseline accuracy | 10 / 12 |
+| Keyword baseline accuracy percentage | 83.33% |
+| Top-1 similarity range | 0.334 to 0.637 |
+
+The correct policy source was retrieved in the top position for all 12 answerable questions. It was also present in the top three results for all 12 questions.
+
+### Semantic retrieval compared with keyword search
+
+I compared the semantic retrieval results with a keyword baseline.
+
+The keyword baseline achieved 10 correct results out of 12, or 83.33%.
+
+Keyword search looks for shared words between the question and policy text. Semantic retrieval uses embeddings to find text with similar meaning, even when the wording is different.
+
+In this experiment, semantic retrieval found the expected policy source for all 12 answerable questions.
+
+### Unanswerable question evaluation
+
+All four unanswerable questions received the required fallback response.
+
+| Unanswerable question | Top-1 similarity | Result |
+|---|---:|---|
+| Cricket final question | 0.069 | Fallback |
+| Paneer recipe question | -0.047 | Fallback |
+| Student discount question | 0.295 | Fallback |
+| International roaming question | 0.304 | Fallback |
+
+The international roaming question was the closest unanswerable question to the retrieval threshold. Its top-1 similarity was 0.304, which is below the threshold of 0.32.
+
+This shows why the threshold is important: a question can retrieve somewhat related policy text without the policy actually containing the answer.
+
+### Grounded and ungrounded answer comparison
+
+I also compared answers generated using the retrieved policy context with answers generated without that policy context.
+
+| Evaluation | Result |
+|---|---:|
+| Correct grounded answers | 12 / 12 |
+| Correct ungrounded answers | 0 / 12 |
+
+The ungrounded responses used a generic answer that was not supported by the expected policy facts. This demonstrates the importance of providing policy context when generating policy answers.
+
+### Smaller chunk experiment
+
+I also tested smaller chunks to see how chunk size affected retrieval and answer generation.
+
+| Setting | Original | Smaller chunks |
+|---|---:|---:|
+| Chunk size | 400 | 200 |
+| Overlap | 60 | 30 |
+| Total chunks | 13 | 25 |
+| Correct policy in top 3 | 12 / 12 | 12 / 12 |
+| Correct grounded answers | 12 / 12 | 8 / 12 |
+
+The smaller chunks retrieved the correct policy within the top three results for all answerable questions, but the number of correct grounded answers decreased to 8 out of 12.
+
+This suggests that retrieving the correct document alone is not enough. The retrieved text must also contain sufficient context to answer the question correctly.
+
+### Saved RAG evaluation
+
+The evaluation results were saved to:
+
+`outputs/rag_eval.csv`
+
+The file contains 16 rows and these columns:
+
+- `question`
+- `expected_file`
+- `top1_source`
+- `top1_similarity`
+- `hit_at_3`
+- `grounded_answer`
+- `ungrounded_answer`
+
+The saved file was checked to confirm that all 12 answerable questions had the expected policy facts and all four unanswerable questions received the correct fallback response.
+
+## D5. Generate subscriber retention briefs
+
+The final task connects the churn model, subscriber segments and policy assistant to generate short retention briefs for high-priority subscribers.
+
+I implemented this in `copilot.py`.
+
+The program uses the 15 subscribers from:
+
+`outputs/retention_priority.csv`
+
+### Subscriber information
+
+For each subscriber, the program gathers:
+
+- Subscriber ID
+- Churn probability
+- Risk band
+- Tenure in months
+- Number of failed recharges in the previous six months
+- Subscriber segment
+
+The tenure and failed recharge information are obtained from the SQLite database. The segment name is obtained from `outputs/segments.csv`.
+
+### Risk bands
+
+I assigned risk bands using the churn probability:
+
+| Risk band | Churn probability |
+|---|---|
+| High | 0.40 or higher |
+| Medium | 0.20 to below 0.40 |
+| Low | Below 0.20 |
+
+### Model verification
+
+Before generating the briefs, the program recalculates the model predictions and compares them with the probabilities in the retention priority file.
+
+| Verification | Result |
+|---|---:|
+| Predictions compared | 15 |
+| Matching predictions | 15 |
+| Consistency check | Passed |
+
+All 15 model predictions matched the saved priority probabilities within the configured tolerance.
+
+### Policy-based retention recommendations
+
+The program creates a subscriber-specific policy retrieval query using the subscriber's risk band, tenure and number of failed recharges.
+
+It retrieves the relevant retention policy information from ChromaDB and sends the subscriber facts and retrieved policy context to the LLM.
+
+The prompt instructs the model to:
+
+- Generate a JSON response.
+- Recommend an action based on the subscriber facts.
+- Use the retrieved policy information.
+- Return a valid policy source.
+
+I used a Pydantic model called `RetentionBrief` to validate the generated response.
+
+The validation checks the subscriber ID, risk band, recommended action and policy source. Invalid responses can be retried, and records that cannot be validated are marked for manual review.
+
+### Retention brief example
+
+For subscriber `TP00798`, the program generated the following information:
+
+**Subscriber facts**
+
+| Field | Value |
+|---|---|
+| Subscriber ID | TP00798 |
+| Churn probability | 0.817617 |
+| Risk band | High |
+| Tenure | 13 months |
+| Failed recharges in six months | 3 |
+| Segment | Premium |
+
+**Generated retention brief**
+
+| Field | Result |
+|---|---|
+| Subscriber ID | TP00798 |
+| Risk band | High |
+| Recommended action | Offer an auto-renew setup call and a 7 day grace extension. |
+| Policy source | `retention_offers_policy.txt` |
+
+The consistency check passed for this subscriber.
+
+### Full retention brief results
+
+| Result | Count |
+|---|---:|
+| Briefs generated | 15 |
+| Consistent briefs | 15 |
+| Manual review records | 0 |
+| High-risk subscribers | 14 |
+| Medium-risk subscribers | 1 |
+| Low-risk subscribers | 0 |
+
+### Recommended action distribution
+
+| Recommended action | Subscribers |
+|---|---:|
+| Auto-renew setup call and 7-day grace extension | 4 |
+| 15% loyalty discount | 4 |
+| Free add-on pack for 2 months | 6 |
+| No offer; keep monitoring | 1 |
+
+All 15 generated briefs used `retention_offers_policy.txt` as the policy source.
+
+The full run made 16 mock API calls.
+
+### Saved retention briefs
+
+The results were saved to:
+
+`outputs/retention_briefs.jsonl`
+
+The file contains 15 records. Each record includes:
+
+- `facts`
+- `brief`
+- `consistency_check`
+
+The saved JSONL file was checked to confirm that all 15 subscribers have valid briefs and that every consistency check passed.
+
+### Part D conclusion
+
+Part D combines prompt engineering, structured extraction, policy retrieval and subscriber-level retention recommendations.
+
+The few-shot ticket classifier achieved 97.26% accuracy. Pydantic validation produced 146 valid ticket records out of 150. The policy assistant retrieved the correct policy source for all 12 answerable questions and returned the fallback response for all four unanswerable questions.
+
+Finally, the retention copilot generated 15 consistent retention briefs using the churn predictions, subscriber information, segments and policy documents.
+
+The main Part D output files are:
+
+- `outputs/ticket_classification.csv`
+- `outputs/ticket_extractions.jsonl`
+- `outputs/rag_eval.csv`
+- `outputs/retention_briefs.jsonl`
 
 ---
 
 # Limitations and Next Steps
 
-This project uses synthetic subscriber data, so the results may not fully represent real Tata Play subscriber behaviour.
+## Limitations
 
-The churn model and recharge prediction model were tested using the available dataset. Their performance should be checked again using newer data before they are used in a real business setting.
+1. **Synthetic data:** The project uses synthetic Tata Play subscriber data. The results may not represent the behaviour of real subscribers, and the model should be tested with suitable real-world data before business use.
 
-The revenue-at-risk list uses test subscribers whose actual churn outcomes are already known. It is useful for demonstrating the method, but it should not be treated as a live prediction of future revenue loss.
+2. **Limited observation period:** Recharge features were calculated using data up to 31 March 2026. The project does not test how model performance changes across multiple future time periods.
 
-Part D will add ticket classification, ticket information extraction, policy-based answers and retention briefs. Further improvements could include testing the system on real data, monitoring model performance and updating the models as subscriber behaviour changes.
+3. **Test-set revenue-at-risk limitation:** The revenue-at-risk analysis uses test subscribers whose actual churn outcomes are already known. The priority list demonstrates the calculation, but it is not a forward-looking evaluation of future revenue loss.
+
+4. **Mock LLM responses:** The experiments use the supplied mock LLM API. Its results are useful for testing prompts, retries and validation, but they do not establish how a live LLM would perform.
+
+5. **Classification errors:** The few-shot classifier still misclassified four tickets. Mixed customer requests and negated cancellation statements were difficult for the classifier to interpret. These cases may need human review or a multi-label classification approach.
+
+6. **Limited policy documents:** The RAG system uses five policy files and 13 chunks with a similarity threshold of 0.32. The international roaming question had a similarity of 0.304, close to the threshold. More policy documents and a larger set of evaluation questions would help test retrieval reliability.
+
+7. **In-memory vector database:** The ChromaDB collection is created in memory when the policy assistant runs. A production system would need persistent storage and a process for updating policy documents.
+
+8. **Limited live API testing:** Live API mode was implemented but was not used for the reported experiments. Live API responses, costs, latency and reliability have not been evaluated.
+
+## Next Steps
+
+- Test the churn and recharge prediction models using anonymised real subscriber data.
+- Use time-based validation to check whether the models continue to perform well on newer subscriber activity.
+- Monitor churn precision, recall, F1 score and business cost after deployment.
+- Review difficult or low-confidence tickets manually and improve the classifier with more examples of mixed intents and negation.
+- Expand the policy knowledge base and test it with more answerable and unanswerable questions.
+- Re-evaluate the RAG similarity threshold using a larger evaluation dataset.
+- Use persistent vector storage and a controlled process for updating policy documents.
+- Test the retention briefs with support staff and collect feedback on whether the recommendations are useful.
+- Add monitoring, access controls and appropriate data-protection checks before using real subscriber information.
+
+Overall, this project demonstrates an end-to-end workflow for cleaning subscriber data, analysing recharge behaviour, predicting churn, creating subscriber segments and supporting retention teams with policy-grounded recommendations.
