@@ -19,70 +19,106 @@ All monetary values are in Indian Rupees (INR).
 - Python 3.12.10
 - The libraries listed in `requirements.txt`
 
-The project uses a virtual environment to keep its Python libraries separate from other projects.
+Run the following commands in Windows PowerShell from the project root directory, in the order shown. These commands create the virtual environment, generate the data and run all four project parts.
 
-### Create and activate the virtual environment
+1. Create the virtual environment:
 
-Run these commands in Windows PowerShell from the project folder:
+   ```powershell
+   python -m venv .venv
+   ```
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+2. Activate the virtual environment:
 
-### Install the required libraries
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   ```
 
-```powershell
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+3. Upgrade pip and install the required libraries:
 
-The `requirements.txt` file was generated using:
+   ```powershell
+   python -m pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
 
-```powershell
-python -m pip freeze > requirements.txt
-```
+4. Generate the synthetic datasets and policy files:
 
-### Generate the data
+   ```powershell
+   python generate_data.py
+   ```
 
-Run:
+   Expected output:
 
-```powershell
-python generate_data.py
-```
+   ```text
+   generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5
+   ```
 
-Expected output:
+5. Audit the raw data (Part A):
 
-```text
-generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5
-```
+   ```powershell
+   python audit_raw.py
+   ```
 
-The supplied `generate_data.py` and `mock_llm.py` files were kept unchanged.
+6. Clean the subscriber and recharge data (Part A):
 
-### Run Part A
+   ```powershell
+   python clean_data.py
+   ```
 
-Run these commands from the project root directory:
+7. Store the cleaned data in SQLite (Part A):
 
-```powershell
-python audit_raw.py
-python clean_data.py
-python store_data.py
-python sql/run_queries.py
-```
+   ```powershell
+   python store_data.py
+   ```
 
-### Run Part B
+8. Run the four SQL queries (Part A):
 
-```powershell
-python churn_prediction.py
-```
+   ```powershell
+   python sql/run_queries.py
+   ```
 
-### Run Part C
+9. Train, evaluate and save the churn model (Part B):
 
-```powershell
-python segmentation.py
-```
+   ```powershell
+   python churn_prediction.py
+   ```
 
-Part D commands will be added after its implementation is complete.
+10. Run subscriber segmentation, recharge regression and revenue-at-risk analysis (Part C):
+
+    ```powershell
+    python segmentation.py
+    ```
+
+11. Run the LLM client demonstrations for error handling, token limits, conversation context and rate-limit retries (Part D):
+
+    ```powershell
+    python llm_client.py
+    ```
+
+12. Run the weak, zero-shot and few-shot ticket classification experiments (Part D):
+
+    ```powershell
+    python -c "from llm_client import run_classification_experiments; run_classification_experiments()"
+    ```
+
+13. Run structured ticket extraction and Pydantic validation (Part D):
+
+    ```powershell
+    python -c "from llm_client import run_extraction_experiment; run_extraction_experiment()"
+    ```
+
+14. Run policy retrieval evaluation and the smaller-chunk comparison (Part D):
+
+    ```powershell
+    python policy_assistant.py
+    ```
+
+15. Generate and validate the subscriber retention briefs (Part D):
+
+    ```powershell
+    python copilot.py
+    ```
+
+The supplied `generate_data.py` and `mock_llm.py` files were kept unchanged. The default LLM configuration uses the offline mock, so the reproduction steps do not require an API key or paid service.
 
 ---
 
@@ -1065,7 +1101,7 @@ The default configuration uses the supplied mock API. The client also supports l
 
 The client retries rate-limit responses using exponential backoff. It does not retry ordinary errors such as 400, 401 or 404.
 
-The API key is read from the `OPENROUTER_API_KEY` environment variable in live mode. It is not hardcoded in the Python file.
+The API key is read from the `OPENROUTER_API_KEY` environment variable in live mode. It is not hardcoded in the Python file. Live mode is optional and is not used by the reproduction commands above; the default mock mode is sufficient to run and evaluate the project without an API key or paid service.
 
 ### Client demonstrations
 
